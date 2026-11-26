@@ -1911,6 +1911,13 @@ def build_pay_detail_index(md_orders, cap=None, pay_days=None):
             if r:
                 new_cache[r[0]] = {"ext": r[1], "pay": r[2], "dep": r[3], "src": r[4], "day": id_date.get(r[0], ""), "fb": r[5], "dn": r[6]}
                 _old = cache.get(r[0])
+                # 2026-11-25.1: карточка МойДроп не знает SalesDrive «Оплачено» и даёт «cod» — не затираем «full»,
+                # который поставил sync_pay_to_cache (задача ads). Иначе частый прогон phone каждый час сбрасывал
+                # полную оплату свежих заказов, и в портале «Повна оплата» за последние дни была 0.
+                # Снять «full» может только sync_pay_to_cache (видит «Оплачено»); задаток по карточке главнее.
+                if (r[2] == "cod" and isinstance(_old, dict) and _old.get("pay") == "full"
+                        and str(_old.get("ext") or "") == str(r[1])):
+                    new_cache[r[0]]["pay"] = "full"
                 if isinstance(_old, dict) and "self" in _old and str(_old.get("ext") or "") == str(r[1]):
                     new_cache[r[0]]["self"] = _old["self"]   # «Сами оформили» не теряем при перезаписи записи
     cache.update(new_cache)
@@ -2401,7 +2408,7 @@ def _phone_detail_debug(md_orders):
 
 # ВЕРСИЯ СБОРЩИКА. Пишется в Firebase shop-reports/versions/ads при каждом запуске — портал «Звіти»
 # сравнивает с требуемой и показывает красную плашку, если на сервере стоит старая копия.
-COLLECTOR_VERSION = "2026-11-19.2"
+COLLECTOR_VERSION = "2026-11-25.1"
 
 
 
