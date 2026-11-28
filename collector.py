@@ -283,7 +283,8 @@ def extract(o):
         "shop": shop_of(o),
         "sajt": o.get("sajt"),
         "expenses": o.get("expensesAmount"),
-        "payed": _num(o.get("payedAmount")),        # SalesDrive «Оплачено» → полная оплата, если > 0
+        "payed": _num(o.get("payedAmount")),        # SalesDrive «Оплачено» (полная или задаток — см. _pay_by_sd)
+        "amount": _num(o.get("paymentAmount")),     # SalesDrive «Сума» заказа
         "comment": str(o.get("comment") or ""),
         "source": site_source(o),
         "utmCampaign": _dec_camp(o.get("utmCampaign") or o.get("utm_campaign") or ""),
@@ -635,9 +636,12 @@ def push_ads_firebase(agg):
 # ПРАВИЛА ТИПА ОПЛАТЫ (01.11.2026):
 #  задаток — ТОЛЬКО если в примечании есть слово «задаток/завдаток» И СРАЗУ ЗА НИМ СУММА («завдаток 200»).
 #            Слово без суммы — НЕ задаток.
-#  полная оплата — поле SalesDrive «Оплачено» (payedAmount) > 0.
+#  2026-11-28.1 (владелец 28.11): задаток теперь пишут в SalesDrive «Оплачено» (payedAmount):
+#    полная оплата — «Оплачено» ≥ «Сума» (paymentAmount) − 1 грн, обе > 0;
+#    задаток      — 0 < «Оплачено» < «Сума» − 1 (depAmt = «Оплачено»), по сути наложенный платёж;
 #  иначе — накладений платіж.
-# Задаток проверяется первым (есть «завдаток 200» → задаток, даже если «Оплачено» заполнено).
+# Примечание «завдаток 200» проверяется первым (оно главнее «Оплачено»).
+# Если «Сума» неизвестна (0) — «Оплачено» > 0 считаем полной оплатой, как раньше.
 _DEPOSIT_RX = re.compile(r"(?:за[вй]?д[ао]т[оа]?к|zav?datok)[a-zа-яіїє]*[\s:\-–—=]*(\d{2,5})", re.I)
 _DEPOSIT_AMT_RX = _DEPOSIT_RX
 _DEPOSIT_WORD_RX = re.compile(r"за[вй]?д[ао]т[оа]?к|zav?datok", re.I)   # просто упоминание задатка (без суммы)
@@ -646,13 +650,25 @@ def _deposit_mentioned(*texts):
     """1, если в любом из текстов есть слово «задаток/завдаток» (с суммой или без)."""
     return 1 if any(_DEPOSIT_WORD_RX.search(str(t or "")) for t in texts) else 0
 
-def _paytype(desc, status_title=None, sd_payed=0):
-    """'deposit' | 'full' | 'cod': примечание (задаток+сумма) → SalesDrive «Оплачено» → накладений."""
+def _pay_by_sd(payed, amount):
+    """Тип оплаты по SalesDrive «Оплачено»/«Сума» → (pay, depAmt).
+      «Оплачено» ≥ «Сума» − 1 (обе > 0)  → ("full", 0)
+      0 < «Оплачено» < «Сума» − 1         → ("deposit", «Оплачено»)
+      «Оплачено» > 0, «Сума» неизвестна   → ("full", 0)  (как до 2026-11-28.1)
+      иначе                               → ("cod", 0)"""
+    p, a = _num(payed), _num(amount)
+    if p <= 0:
+        return "cod", 0
+    if a <= 0 or p >= a - 1:
+        return "full", 0
+    return "deposit", round(p, 2)
+
+
+def _paytype(desc, status_title=None, sd_payed=0, sd_amount=0):
+    """'deposit' | 'full' | 'cod': примечание (задаток+сумма) → SalesDrive «Оплачено»/«Сума» → накладений."""
     if _DEPOSIT_RX.search(desc or ""):
         return "deposit"
-    if _num(sd_payed) > 0:
-        return "full"
-    return "cod"
+    return _pay_by_sd(sd_payed, sd_amount)[0]
 
 def _deposit_amount(desc):
     m = _DEPOSIT_AMT_RX.search(desc or "")
@@ -681,10 +697,11 @@ def _find_deposit_note(obj, depth=0):
     return None
 
 
-def _pay_from_detail(d, list_order=None, sd_payed=0):
-    """Тип оплаты по карточке MyDrop (+ SalesDrive «Оплачено»). Возвращает (pay, depAmt).
+def _pay_from_detail(d, list_order=None, sd_payed=0, sd_amount=0):
+    """Тип оплаты по карточке MyDrop (+ SalesDrive «Оплачено»/«Сума»). Возвращает (pay, depAmt).
       1) ЗАДАТОК — примечание со словом «задаток/завдаток» И суммой сразу за ним (любое строковое поле карточки);
-      2) ПОЛНАЯ ОПЛАТА — SalesDrive payedAmount («Оплачено») > 0 (цвет строки/предоплата MyDrop НЕ смотрим);
+      2) SalesDrive: «Оплачено» ≥ «Сума» − 1 → полная; 0 < «Оплачено» < «Сума» − 1 → задаток = «Оплачено»
+         (цвет строки/предоплата MyDrop НЕ смотрим);
       3) иначе — накладений платіж."""
     d = d or {}
     dep_hit = _find_deposit_note(d)
@@ -694,9 +711,7 @@ def _pay_from_detail(d, list_order=None, sd_payed=0):
         amt = _deposit_amount(dep_hit)
         if amt > 0:
             return "deposit", amt
-    if _num(sd_payed) > 0:
-        return "full", 0
-    return "cod", 0
+    return _pay_by_sd(sd_payed, sd_amount)
 
 
 def build_ord(orders, mbe=None, mbe_ph=None, pay_idx=None):
@@ -784,18 +799,19 @@ def build_ord(orders, mbe=None, mbe_ph=None, pay_idx=None):
             sale = e["mainSum"]
             pay = "cod"; depAmt = 0
         # ТИП ОПЛАТЫ: 1) задаток (слово+сумма в примечании MyDrop — деталь/список — или в комментарии SalesDrive)
-        #             2) полная оплата — SalesDrive «Оплачено» > 0   3) иначе накладений
+        #             2) SalesDrive «Оплачено»/«Сума»: ≥ Сума−1 → полная; меньше → задаток = «Оплачено»
+        #             3) иначе накладений
         pd = pay_idx.get(str(e["externalId"] or ""))
+        dsd = 0   # 1 = задаток взят из «Оплачено» SalesDrive (не из примечания)
         if pd and pd[0] == "deposit" and _num(pd[1]) > 0:
             pay, depAmt = "deposit", pd[1]
         elif pay == "deposit" and _num(depAmt) > 0:
             pass
         elif _deposit_amount(e.get("comment")) > 0:
             pay, depAmt = "deposit", _deposit_amount(e.get("comment"))
-        elif _num(e.get("payed")) > 0:
-            pay, depAmt = "full", 0
         else:
-            pay, depAmt = "cod", 0
+            pay, depAmt = _pay_by_sd(e.get("payed"), e.get("amount"))
+            dsd = 1 if pay == "deposit" else 0
         # ЗАДАТОК: заказ в MyDrop оформлен на сумму минус задаток → возвращаем его в продажну и маржу
         # апрувнутого заказа (по отказам тоже — задаток остаётся у нас, перекрывает доставку).
         if pay == "deposit" and approved and _num(depAmt) > 0:
@@ -805,7 +821,7 @@ def build_ord(orders, mbe=None, mbe_ph=None, pay_idx=None):
             "catKey": catkey, "catName": catname, "camp": camp,
             "approved": approved, "sold": sold, "refused": refused,
             "sum": sale, "upsSum": ups, "upsCount": 1 if e["upsells"] else 0,
-            "margin": margin, "drop": drop, "pay": pay, "depAmt": depAmt,
+            "margin": margin, "drop": drop, "pay": pay, "depAmt": depAmt, "dsd": dsd,
             "depNote": 1 if (pay == "deposit" or (_pd0 and len(_pd0) > 3 and _pd0[3]) or (isinstance(m, dict) and m.get("depNote")) or _deposit_mentioned(e.get("comment"))) else 0,
             "notCounted": 1 if (isinstance(m, dict) and m.get("notCounted")) else 0,
             "items": items, "ext": str(e["externalId"] or ""),
@@ -1136,8 +1152,10 @@ def sync_pay_to_cache(ordtree):
                     continue
                 mid, c = hit
                 pay, dep, dn = o.get("pay", "cod"), o.get("depAmt", 0), 1 if o.get("depNote") else 0
-                if c.get("pay") != pay or c.get("dep") != dep or (c.get("dn") or 0) != dn:
-                    upd[mid] = {"pay": pay, "dep": dep, "dn": dn}
+                dsd = 1 if (pay == "deposit" and o.get("dsd")) else 0   # задаток из «Оплачено» SalesDrive
+                if (c.get("pay") != pay or c.get("dep") != dep or (c.get("dn") or 0) != dn
+                        or (c.get("dsd") or 0) != dsd):
+                    upd[mid] = {"pay": pay, "dep": dep, "dn": dn, "dsd": dsd}
     if upd:
         payload = {f"{mid}/{k}": v for mid, d in upd.items() for k, v in d.items()}
         requests.patch(f"{FIREBASE_DB_URL}/shop-reports/ads-pay-cache2.json",
@@ -1918,6 +1936,10 @@ def build_pay_detail_index(md_orders, cap=None, pay_days=None):
                 if (r[2] == "cod" and isinstance(_old, dict) and _old.get("pay") == "full"
                         and str(_old.get("ext") or "") == str(r[1])):
                     new_cache[r[0]]["pay"] = "full"
+                # 2026-11-28.1: так же не затираем задаток из «Оплачено» SalesDrive (dsd=1) — карточка его не видит.
+                if (r[2] == "cod" and isinstance(_old, dict) and _old.get("pay") == "deposit" and _old.get("dsd")
+                        and str(_old.get("ext") or "") == str(r[1])):
+                    new_cache[r[0]].update({"pay": "deposit", "dep": _old.get("dep", 0), "dsd": 1})
                 if isinstance(_old, dict) and "self" in _old and str(_old.get("ext") or "") == str(r[1]):
                     new_cache[r[0]]["self"] = _old["self"]   # «Сами оформили» не теряем при перезаписи записи
     cache.update(new_cache)
@@ -1946,7 +1968,13 @@ def build_pay_detail_index(md_orders, cap=None, pay_days=None):
             fb = 1 if ("facebook" in lsrc.lower() or c.get("fb")) else 0
             if "facebook" in lsrc.lower():
                 fb_loc += 1
-            out[c["ext"]] = (c.get("pay", "cod"), c.get("dep", 0), fb, 1 if c.get("dn") else 0)   # (pay, depAmt, fb, упоминание задатка)
+            _cp, _cd = c.get("pay", "cod"), c.get("dep", 0)
+            if _cp == "deposit" and c.get("dsd"):
+                # задаток из «Оплачено» SalesDrive — не «примечание»: build_ord пересчитает его по свежим
+                # «Оплачено»/«Сума» (доплатили до полной → full), поэтому в pay_idx не даём ему приоритет.
+                _cp, _cd = "cod", 0
+            _dn = 0 if (c.get("pay") == "deposit" and c.get("dsd")) else (1 if c.get("dn") else 0)
+            out[c["ext"]] = (_cp, _cd, fb, _dn)   # (pay, depAmt, fb, упоминание задатка)
     print(f"pay-detail: FB по order-loc (MyDrop «Ист. трафика»): {fb_loc}")
     print(f"pay-detail: pay_idx готов на {len(out)} заказов")
     return out
@@ -2294,13 +2322,16 @@ def find_and_add_missing(md_orders, days=None):
         ups = 0.0
         # тип оплаты: задаток (примечание MyDrop / кэш детали / комментарий SD) → SD «Оплачено» → накладений
         pay, depAmt = info.get("pay", "cod"), info.get("depAmt", 0)
+        dsd = 0
         if not (pay == "deposit" and _num(depAmt) > 0):
-            if c.get("pay") == "deposit" and _num(c.get("dep")) > 0:
-                pay, depAmt = "deposit", c.get("dep")
+            if c.get("pay") == "deposit" and _num(c.get("dep")) > 0 and not (sd and c.get("dsd")):
+                pay, depAmt = "deposit", c.get("dep"); dsd = 1 if c.get("dsd") else 0
             elif sd and _deposit_amount(extract(sd).get("comment")) > 0:
                 pay, depAmt = "deposit", _deposit_amount(extract(sd).get("comment"))
-            elif sd and _num(extract(sd).get("payed")) > 0:
-                pay, depAmt = "full", 0
+            elif sd:
+                _e = extract(sd)
+                pay, depAmt = _pay_by_sd(_e.get("payed"), _e.get("amount"))
+                dsd = 1 if pay == "deposit" else 0
             else:
                 pay, depAmt = "cod", 0
         _dep = _num(depAmt) if (pay == "deposit" and info["approved"]) else 0   # задаток → в продажну/маржу
@@ -2308,7 +2339,8 @@ def find_and_add_missing(md_orders, days=None):
                "approved": info["approved"], "sold": info["sold"], "refused": info["refused"],
                "sum": round(_num(info["total"]) + _dep, 2), "upsSum": ups, "upsCount": 0,
                "margin": round(info["gross"] + _dep, 2), "drop": info["drop"],
-               "pay": pay, "depAmt": depAmt, "depNote": 1 if (pay == "deposit" or info.get("depNote") or c.get("dn")) else 0,
+               "pay": pay, "depAmt": depAmt, "dsd": dsd,
+               "depNote": 1 if (pay == "deposit" or info.get("depNote") or (c.get("dn") and not c.get("dsd"))) else 0,
                "notCounted": 1 if info.get("notCounted") else 0,
                "items": items, "ext": ext, "fromMD": 1}
         added.setdefault(src, {}).setdefault(day, {})[oid_key] = rec
@@ -2408,7 +2440,7 @@ def _phone_detail_debug(md_orders):
 
 # ВЕРСИЯ СБОРЩИКА. Пишется в Firebase shop-reports/versions/ads при каждом запуске — портал «Звіти»
 # сравнивает с требуемой и показывает красную плашку, если на сервере стоит старая копия.
-COLLECTOR_VERSION = "2026-11-25.1"
+COLLECTOR_VERSION = "2026-11-28.1"
 
 
 
