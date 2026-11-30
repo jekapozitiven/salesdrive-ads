@@ -1,58 +1,68 @@
 name: Ads collector (SalesDrive)
 
+# ВРЕМЕННО (30.11.2026, Олег по поручению Шефа, «да» владельца 12:55): сервер DigitalOcean заблокирован,
+# поэтому «Реклама» идёт отсюда по расписанию. ВЫКЛЮЧАТЕЛЬ: Settings → Variables → GHA_ADS_ON
+# (любое значение, кроме "1" = не запускать по расписанию). КОГДА СЕРВЕР ВЕРНЁТСЯ: удалить блок schedule
+# ниже (и в phone.yml) + переменную GHA_ADS_ON, запись в handoff-portal.md.
 on:
+  schedule:
+    - cron: "5,35 * * * *"    # каждые 30 мин (UTC = Киев−2); ночной полный прогон сам по MD_FULL_HOURS 1–3 Киев
   workflow_dispatch:
     inputs:
-      probe:
-        description: "Разведка полей (1 = разведка). Пусто/0 = боевой сбор."
-        required: false
-        default: ""
       days:
         description: "За сколько последних дней тянуть"
         required: false
         default: "14"
-      mydrop:
-        description: "Разведка MyDrop (поле связи + маржа): напиши 1"
+      full:
+        description: "MD_FULL: пусто = по времени, 0 = частый, 1 = полный"
         required: false
-        default: ""
-  # Расписание убрано: запуск идёт снаружи через Cloudflare-воркер gh-scheduler
-  # (надёжный кран, раз в 2 часа). GitHub-cron не используем.
+        default: "0"
+
+# свой прогон не идёт внахлёст сам с собой (phone — отдельная очередь: SalesDrive не трогает, как в октябре на Actions)
+concurrency:
+  group: ads-collector
+  cancel-in-progress: false
 
 jobs:
   collect:
+    if: github.event_name == 'workflow_dispatch' || vars.GHA_ADS_ON == '1'
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: pip install requests
+      - name: Отметка ночного полного прогона (между запусками)
+        uses: actions/cache/restore@v4
+        with:
+          path: .full-run-ads.json
+          key: full-run-ads-${{ github.run_id }}
+          restore-keys: full-run-ads-
       - name: Run collector
         env:
           SALESDRIVE_URL: ${{ secrets.SALESDRIVE_URL }}
           SALESDRIVE_API_KEY: ${{ secrets.SALESDRIVE_API_KEY }}
+          SALESDRIVE_API_KEY2: ${{ secrets.SALESDRIVE_API_KEY2 }}
+          SALESDRIVE_API_KEY3: ${{ secrets.SALESDRIVE_API_KEY3 }}
           SD_DAYS: ${{ github.event.inputs.days || '14' }}
-          # по расписанию inputs пусты -> '0' (боевой). При ручном запуске берётся поле формы.
-          SD_PROBE: ${{ github.event.inputs.probe || '0' }}
-          # категорию берём из воркера «Товары» (публичный /lookup) — токены не нужны.
-          # id статусов SalesDrive, которые = апрув (через запятую), напр. "6,9,11":
+          SD_PROBE: "0"
+          MD_FULL: ${{ github.event.inputs.full }}
           APRUV_STATUS: ${{ secrets.APRUV_STATUS }}
           FIREBASE_DB_URL: ${{ secrets.FIREBASE_DB_URL }}
-          # для майстер-списку категорій по магазинах:
           TOKEN_BLACKSTREET: ${{ secrets.TOKEN_BLACKSTREET }}
           TOKEN_BONNA: ${{ secrets.TOKEN_BONNA }}
-          HOROSHOP_DOMAIN: ${{ secrets.HOROSHOP_DOMAIN }}
+          HOROSHOP_DOMAIN: ${{ secrets.HOROSHOP_DOMAIN || 'blink.in.ua' }}
           HOROSHOP_LOGIN: ${{ secrets.HOROSHOP_LOGIN }}
           HOROSHOP_PASSWORD: ${{ secrets.HOROSHOP_PASSWORD }}
-          # маржа/дроп из MyDrop:
           MYDROP_API_KEY: ${{ secrets.MYDROP_API_KEY }}
-          SD_MYDROP: ${{ github.event.inputs.mydrop }}
-        run: python collector.py
-
-      - name: Upload sample (если был обычный прогон)
-        if: always()
-        uses: actions/upload-artifact@v4
+          RETURNS_CSV_URL: ${{ secrets.RETURNS_CSV_URL }}
+          NO_SELF_UPDATE: "1"
+        run: python -u collector.py
+      - name: Сохранить отметку полного прогона
+        if: always() && hashFiles('.full-run-ads.json') != ''
+        uses: actions/cache/save@v4
         with:
-          name: orders_sample
-          path: orders_sample.json
-          if-no-files-found: ignore
+          path: .full-run-ads.json
+          key: full-run-ads-${{ github.run_id }}

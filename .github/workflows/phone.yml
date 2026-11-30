@@ -1,22 +1,32 @@
 name: Phone orders (MyDrop only)
 
-# Лёгкий частый прогон: ТОЛЬКО MyDrop -> ручные (web) заказы в корзину «Телефон».
-# SalesDrive НЕ трогает, поэтому его суточную квоту (1000) не тратит.
-
+# ВРЕМЕННО (30.11.2026): сервер DO заблокирован. Выключатель — та же переменная GHA_ADS_ON.
+# КОГДА СЕРВЕР ВЕРНЁТСЯ: удалить блок schedule.
 on:
-  # Расписание убрано: запуск идёт снаружи через Cloudflare-воркер gh-scheduler
-  # (надёжный кран). GitHub-cron не используем.
+  schedule:
+    - cron: "*/15 * * * *"    # как на сервере: раз в 15 мин (прогон ~40 мин → фактически подряд)
   workflow_dispatch:
+
+concurrency:
+  group: phone-collector
+  cancel-in-progress: false
 
 jobs:
   phone:
+    if: github.event_name == 'workflow_dispatch' || vars.GHA_ADS_ON == '1'
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: pip install requests
+      - uses: actions/cache/restore@v4
+        with:
+          path: .full-run-phone.json
+          key: full-run-phone-${{ github.run_id }}
+          restore-keys: full-run-phone-
       - name: Run phone-only collector
         env:
           SD_PHONE_ONLY: "1"
@@ -24,4 +34,10 @@ jobs:
           FIREBASE_DB_URL: ${{ secrets.FIREBASE_DB_URL }}
           PHONE_DAYS: "3"
           PHONE_MAX_PAGES: "40"
-        run: python collector.py
+          NO_SELF_UPDATE: "1"
+        run: python -u collector.py
+      - if: always() && hashFiles('.full-run-phone.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .full-run-phone.json
+          key: full-run-phone-${{ github.run_id }}
