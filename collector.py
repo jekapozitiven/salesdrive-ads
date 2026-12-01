@@ -714,6 +714,33 @@ def _pay_from_detail(d, list_order=None, sd_payed=0, sd_amount=0):
     return _pay_by_sd(sd_payed, sd_amount)
 
 
+# --- комментарий менеджера SalesDrive для отказов (sd-note-1201) ---
+# ads-ord/<src>/<день>/<id>.note — только Відмова(6) / Повернення(7) / Нелід(16): чтобы аналитика видела причину.
+# Телефоны/ТТН/карты (7+ цифр, в т.ч. с пробелами, скобками, дефисами) и e-mail вырезаются; длина ≤ NOTE_MAX.
+SD_NOTE_STATUS = {"6", "7", "16"}
+NOTE_MAX = 300
+_NOTE_NUM_RE = re.compile(r"\+?\d(?:[\s()\-]*\d){6,}")
+_NOTE_MAIL_RE = re.compile(r"[\w.+\-]+@[\w\-]+\.[\w.\-]+")
+
+
+def _clean_note(text):
+    """Комментарий → безопасная короткая строка: без телефонов/длинных номеров и почты, пробелы схлопнуты, ≤ NOTE_MAX."""
+    t = str(text or "")
+    t = _NOTE_MAIL_RE.sub("[почта]", t)
+    t = _NOTE_NUM_RE.sub("[номер]", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    if len(t) > NOTE_MAX:
+        t = t[:NOTE_MAX - 1].rstrip() + "…"
+    return t
+
+
+def _sd_note(o):
+    """note для ads-ord: очищенный comment SalesDrive, только для статусов SD_NOTE_STATUS; иначе ''."""
+    if not isinstance(o, dict) or str(o.get("statusId")) not in SD_NOTE_STATUS:
+        return ""
+    return _clean_note(o.get("comment"))
+
+
 def build_ord(orders, mbe=None, mbe_ph=None, pay_idx=None):
     """Пер-заказная детализация (навсегда): srckey -> day -> oid -> запись с товарами.
     Запись: {catKey,catName,approved,sum,upsSum,upsCount,margin,drop,items,ext,pay,depAmt}.
@@ -828,6 +855,9 @@ def build_ord(orders, mbe=None, mbe_ph=None, pay_idx=None):
         }
         if SD_SELF_KEY:   # «Сами оформили» (SalesDrive): 1 = оформили мы, 0 = КЦ
             out[fbkey(e["source"])][day][oid]["self"] = _sd_self_val(x.get(SD_SELF_KEY))
+        _note = _sd_note(x)   # комментарий менеджера — только Відмова/Повернення/Нелід
+        if _note:
+            out[fbkey(e["source"])][day][oid]["note"] = _note
         if _moved_from:
             out.setdefault(fbkey(_moved_from), {}).setdefault(day, {}).setdefault(oid, None)
     return out
@@ -2343,6 +2373,9 @@ def find_and_add_missing(md_orders, days=None):
                "depNote": 1 if (pay == "deposit" or info.get("depNote") or (c.get("dn") and not c.get("dsd"))) else 0,
                "notCounted": 1 if info.get("notCounted") else 0,
                "items": items, "ext": ext, "fromMD": 1}
+        _note = _sd_note(sd) if sd else ""
+        if _note:
+            rec["note"] = _note
         added.setdefault(src, {}).setdefault(day, {})[oid_key] = rec
         existing.add(ext)
         n += 1
@@ -2440,7 +2473,7 @@ def _phone_detail_debug(md_orders):
 
 # ВЕРСИЯ СБОРЩИКА. Пишется в Firebase shop-reports/versions/ads при каждом запуске — портал «Звіти»
 # сравнивает с требуемой и показывает красную плашку, если на сервере стоит старая копия.
-COLLECTOR_VERSION = "2026-11-28.1"
+COLLECTOR_VERSION = "2026-12-01.1"
 
 
 
