@@ -716,18 +716,86 @@ def _pay_from_detail(d, list_order=None, sd_payed=0, sd_amount=0):
 
 # --- комментарий менеджера SalesDrive для отказов (sd-note-1201) ---
 # ads-ord/<src>/<день>/<id>.note — только Відмова(6) / Повернення(7) / Нелід(16): чтобы аналитика видела причину.
-# Телефоны/ТТН/карты (7+ цифр, в т.ч. с пробелами, скобками, дефисами) и e-mail вырезаются; длина ≤ NOTE_MAX.
+# Персональные данные вырезаются: телефоны/ТТН/карты (7+ цифр через пробелы, скобки, точки, дефисы, слэши) → [номер],
+# e-mail → [почта], ФИО клиента/получателя из контактов заказа, отчества и частые имена → [ім'я], адреса → [адреса].
+# Фамилии менеджеров КЦ (NOTE_MANAGERS + env NOTE_MANAGERS) не трогаются. Длина ≤ NOTE_MAX.
 SD_NOTE_STATUS = {"6", "7", "16"}
 NOTE_MAX = 300
-_NOTE_NUM_RE = re.compile(r"\+?\d(?:[\s()\-]*\d){6,}")
+NOTE_MANAGERS = ["Котляр", "Головко", "Артеменко", "Войтюк", "Гудан", "Українець", "Кошіль", "Колодій", "Карпенко",
+                 "Зигалов", "Токаренко", "Петринець"] + [x.strip() for x in os.environ.get("NOTE_MANAGERS", "").split(",") if x.strip()]
+_L = "A-Za-zА-Яа-яЁёІіЇїЄєҐґ'’ʼ"
+_W = f"[{_L}]"
+_NB = f"(?<![{_L}0-9\\[])"       # начало слова (без \b: апостроф и кириллица; не внутри [номер]/[ім'я])
+_NE = f"(?![{_L}0-9])"           # конец слова
 _NOTE_MAIL_RE = re.compile(r"[\w.+\-]+@[\w\-]+\.[\w.\-]+")
+_NOTE_DATE_RE = re.compile(r"(?<!\d)(?:0?[1-9]|[12]\d|3[01])[./](?:0?[1-9]|1[0-2])(?:[./](?:\d{4}|\d{2}))?(?![\d./])")
+_NOTE_NUM_RE = re.compile(r"\(?\+?\(?\d(?:[\s().\-/]*\d){6,}\)?")
+_NOTE_PATR_RE = re.compile(f"{_NB}[А-ЯІЇЄҐ][а-яіїєґ'’ʼ]{{2,}}(?:ович|евич|йович|івна|ївна|овна|евна|івн|ївн|овн|евн)(?:а|у|ем|ом|і|и|ою|ей|ой)?{_NE}")
+_NOTE_ADDR_RES = [
+    re.compile(f"(?i){_NB}(?:відділення|відділ\\.|від\\.|відд\\.|отделение|отд\\.|поштомат|почтомат|пункт|точка видачі)\\s*(?:нп|нової пошти|новой почты|укрпошти|meest)?\\s*(?:№|N|#)?\\s*\\d+"),
+    re.compile(f"(?i){_NB}(?:вул|ул|просп|пров|бульв|пл|пр)\\.\\s*{_W}[{_L}\\-]*(?:\\s+{_W}[{_L}\\-]*)?(?:,?\\s*(?:буд\\.?|д\\.?)?\\s*\\d+[{_L}]?(?:/\\d+)?)?(?:,?\\s*(?:кв\\.?)\\s*\\d+)?"),
+    re.compile(f"(?i){_NB}(?:вулиця|улица|проспект|провулок|переулок|бульвар|площа|площадь)\\s+{_W}[{_L}\\-]*(?:\\s+{_W}[{_L}\\-]*)?(?:,?\\s*\\d+[{_L}]?(?:/\\d+)?)?"),
+    re.compile(f"{_NB}(?:м|с|смт|г|сел|пгт)\\.\\s*[А-ЯІЇЄҐ][{_L}\\-]*"),
+    re.compile(f"{_NB}[А-ЯІЇЄҐ][{_L}\\-]*\\s+(?:обл\\.?|область|р-н|район){_NE}\\.?"),
+    re.compile(f"(?i){_NB}(?:кв|буд)\\.\\s*\\d+[{_L}]?"),
+]
+# частые имена (с заглавной буквы, любое окончание); «Віра», «Надія», «Люба», «Роман» — тоже: с заглавной в середине фразы это имя
+_NOTE_NAMES = ("Олександр Олександра Олексій Олег Ольга Олена Оксана Андрій Андрей Анна Ганна Антон Анастасія Анастасия "
+               "Артем Артём Богдан Богдана Вадим Валентин Валентина Валерій Валерий Василь Василий Вікторія Виктория Віктор Виктор "
+               "Віталій Виталий Владислав Володимир Владимир Галина Денис Дмитро Дмитрий Дарина Дарья Діана Диана Євген Евгений "
+               "Євгенія Евгения Іван Иван Ігор Игорь Ірина Ирина Катерина Екатерина Кирило Кирилл Костянтин Константин Людмила "
+               "Максим Марина Марія Мария Микола Николай Михайло Михаил Назар Наталія Наталья Наталя Никита Микита Павло Павел "
+               "Петро Петр Роман Руслан Сергій Сергей Світлана Светлана Софія София Станіслав Станислав Тарас Тетяна Татьяна "
+               "Юлія Юлия Юрій Юрий Ярослав Ярослава Яна Віра Вера Надія Надежда Любов Любовь Лілія Лилия Алла Алина Аліна "
+               "Вікт Влад Саша Сашко Женя Діма Дима Таня Оля Ліза Лиза Єлизавета Елизавета Христина Кристина Вероніка Вероника "
+               "Каріна Карина Ілля Илья Данило Даниил Матвій Тимур Тимофій Захар Степан Федір Федор Григорій Григорий").split()
 
 
-def _clean_note(text):
-    """Комментарий → безопасная короткая строка: без телефонов/длинных номеров и почты, пробелы схлопнуты, ≤ NOTE_MAX."""
+def _note_stem(tok):
+    """основа слова: без 1–2 последних букв (окончание), не короче 3 букв; '' — слишком короткое."""
+    t = tok.strip("'’ʼ-").lower()
+    if len(t) < 3:
+        return ""
+    cut = 2 if len(t) >= 6 else (1 if len(t) >= 4 else 0)
+    return t[:max(3, len(t) - cut)]
+
+
+_NOTE_MGR_STEMS = {st for st in (_note_stem(m) for m in NOTE_MANAGERS) if st}
+_NOTE_NAMES_RE = re.compile(f"{_NB}(?:" + "|".join(sorted({re.escape(_note_stem(n)[0].upper() + _note_stem(n)[1:]) for n in _NOTE_NAMES}, key=len, reverse=True)) + f")[{_L}]*{_NE}")
+
+
+def _note_contact_stems(o):
+    """основы ФИО клиента и получателя из primaryContact и contacts[] (fName/lName/mName/name), кроме фамилий менеджеров."""
+    stems = set()
+    cs = [o.get("primaryContact")] + list(o.get("contacts") or []) if isinstance(o, dict) else []
+    for c in cs:
+        if not isinstance(c, dict):
+            continue
+        for k in ("fName", "lName", "mName", "name"):
+            for tok in re.split(r"[\s,.;\-]+", str(c.get(k) or "")):
+                st = _note_stem(tok)
+                if st and st not in _NOTE_MGR_STEMS and not st.isdigit():
+                    stems.add(st)
+    return stems
+
+
+def _clean_note(text, stems=()):
+    """Комментарий → короткая строка без ПДн. stems — основы ФИО из контактов заказа (см. _note_contact_stems)."""
     t = str(text or "")
     t = _NOTE_MAIL_RE.sub("[почта]", t)
+    dates = []
+    t = _NOTE_DATE_RE.sub(lambda m: (dates.append(m.group(0)), f"\x00{len(dates) - 1}\x00")[1], t)
     t = _NOTE_NUM_RE.sub("[номер]", t)
+    t = re.sub(r"\x00(\d+)\x00", lambda m: dates[int(m.group(1))], t)
+    for rx in _NOTE_ADDR_RES:
+        t = rx.sub("[адреса]", t)
+    for st in sorted(stems, key=len, reverse=True):
+        t = re.sub(f"(?i){_NB}{re.escape(st)}[{_L}]*{_NE}", "[ім'я]", t)
+    t = _NOTE_PATR_RE.sub("[ім'я]", t)
+    def _name(m):
+        return m.group(0) if _note_stem(m.group(0)) in _NOTE_MGR_STEMS else "[ім'я]"
+    t = _NOTE_NAMES_RE.sub(_name, t)
+    t = re.sub(r"(\[(?:ім'я|адреса|номер)\])(?:[\s,]*\1)+", r"\1", t)
     t = re.sub(r"\s+", " ", t).strip()
     if len(t) > NOTE_MAX:
         t = t[:NOTE_MAX - 1].rstrip() + "…"
@@ -738,8 +806,7 @@ def _sd_note(o):
     """note для ads-ord: очищенный comment SalesDrive, только для статусов SD_NOTE_STATUS; иначе ''."""
     if not isinstance(o, dict) or str(o.get("statusId")) not in SD_NOTE_STATUS:
         return ""
-    return _clean_note(o.get("comment"))
-
+    return _clean_note(o.get("comment"), _note_contact_stems(o))
 
 def build_ord(orders, mbe=None, mbe_ph=None, pay_idx=None):
     """Пер-заказная детализация (навсегда): srckey -> day -> oid -> запись с товарами.
@@ -2473,7 +2540,7 @@ def _phone_detail_debug(md_orders):
 
 # ВЕРСИЯ СБОРЩИКА. Пишется в Firebase shop-reports/versions/ads при каждом запуске — портал «Звіти»
 # сравнивает с требуемой и показывает красную плашку, если на сервере стоит старая копия.
-COLLECTOR_VERSION = "2026-12-01.1"
+COLLECTOR_VERSION = "2026-12-01.2"
 
 
 
