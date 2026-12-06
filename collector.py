@@ -305,6 +305,60 @@ def _base():
     return u
 
 
+# --- sd-limit-1206: общий учёт лимита SalesDrive (10/мин, 100/ч, 1000/сутки на /api/order/list/ — на АККАУНТ, вместе с frosty).
+# Файл того же формата, что scripts/cfrun/sd-usage.mjs на сервере; сервер складывает (/api/cfrun?op=sd_limit, «Здоровье»).
+# На сервере задача «Реклама» работает в папке data/ads → data/ads/sd-usage.json. Учёт не должен ронять прогон.
+SD_USAGE_FILE = os.environ.get("SD_USAGE_FILE", "sd-usage.json")
+SD_EXIT_LIMIT = 3   # код выхода «SalesDrive отказал по лимиту — данных нет»: «Здоровье» видит упавший прогон, а не зелёный
+
+
+def _sd_is_limit(status, text):
+    return status == 429 or (status == 400 and "limit" in str(text or "").lower())
+
+
+def _sd_usage(path, limited, now=None):
+    try:
+        now = now or dt.datetime.now(dt.timezone.utc)
+        hk, dk, iso = now.strftime("%Y-%m-%dT%H"), now.strftime("%Y-%m-%d"), now.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        try:
+            u = json.load(open(SD_USAGE_FILE, encoding="utf-8"))
+            if not (isinstance(u, dict) and u.get("v") == 1 and isinstance(u.get("hours"), dict)):
+                raise ValueError
+        except Exception:
+            u = {"v": 1, "who": "collector", "hours": {}, "days": {}, "last_limit_at": None, "last_limit_path": None, "updated_at": None}
+        is_list = 1 if re.match(r"^/api/order/list/?$", path) else 0
+        h = u["hours"].setdefault(hk, {"n": 0, "list": 0, "limited": 0})
+        h["n"] += 1; h["list"] += is_list; h["limited"] += 1 if limited else 0
+        d = u.setdefault("days", {}).setdefault(dk, {"n": 0, "list": 0})
+        d["n"] += 1; d["list"] += is_list
+        if limited:
+            u["last_limit_at"], u["last_limit_path"] = iso, path[:80]
+        u["updated_at"] = iso
+        for k in sorted(u["hours"])[:-48]:
+            del u["hours"][k]
+        for k in sorted(u["days"])[:-3]:
+            del u["days"][k]
+        tmp = SD_USAGE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(u, f)
+        os.replace(tmp, SD_USAGE_FILE)
+    except Exception as e:
+        print(f"sd-usage: {e}")
+
+
+def _sd_get(path, **kw):
+    """GET к SalesDrive API с учётом в sd-usage.json (сколько запросов и был ли отказ по лимиту)."""
+    r = requests.get(_base() + path, **kw)
+    limited = False
+    if r.status_code in (429, 400):
+        try:
+            limited = _sd_is_limit(r.status_code, r.text)
+        except Exception:
+            limited = r.status_code == 429
+    _sd_usage(path, limited)
+    return r
+
+
 def _next_key():
     """Следующий живой ключ по кругу (round-robin). None — если все упёрлись в лимит."""
     global _sd_key_i
@@ -328,11 +382,11 @@ def fetch_page(page, date_from):
     for attempt in range(tries):
         ki, key = _next_key()
         if key is None:
-            print("SalesDrive: все ключи упёрлись в суточный лимит — пропускаю прогон "
+            print("SalesDrive: все ключи упёрлись в суточный лимит — прогон БЕЗ данных, код 3 "
                   "(следующий по расписанию доберёт после сброса квоты).")
-            sys.exit(0)
-        r = requests.get(_base() + "/api/order/list/", params=params,
-                         headers={"Form-Api-Key": key}, timeout=TIMEOUT)
+            sys.exit(SD_EXIT_LIMIT)
+        r = _sd_get("/api/order/list/", params=params,
+                    headers={"Form-Api-Key": key}, timeout=TIMEOUT)
         if r.status_code == 200:
             try:
                 return r.json()
@@ -347,8 +401,8 @@ def fetch_page(page, date_from):
             _sd_dead.add(ki)
             continue
         raise SystemExit(f"SalesDrive HTTP {r.status_code}: {r.text[:400]}")
-    print("SalesDrive: не удалось получить страницу — пропускаю прогон.")
-    sys.exit(0)
+    print("SalesDrive: не удалось получить страницу (429/5xx после повторов) — прогон БЕЗ данных, код 3.")
+    sys.exit(SD_EXIT_LIMIT)
 
 
 def orders_from(resp):
@@ -2262,7 +2316,7 @@ def sd_order_by_ext(ext):
     if not _key:
         return None
     try:
-        r = requests.get(_base() + "/api/order/list/",
+        r = _sd_get("/api/order/list/",
                          params={"limit": 5, "filter[externalId]": str(ext)},
                          headers={"Form-Api-Key": _key}, timeout=TIMEOUT)
         if r.status_code != 200:
@@ -2474,7 +2528,7 @@ def _phone_detail_debug(md_orders):
 
 # ВЕРСИЯ СБОРЩИКА. Пишется в Firebase shop-reports/versions/ads при каждом запуске — портал «Звіти»
 # сравнивает с требуемой и показывает красную плашку, если на сервере стоит старая копия.
-COLLECTOR_VERSION = "2026-12-06.4"
+COLLECTOR_VERSION = "2026-12-06.5"
 
 
 
