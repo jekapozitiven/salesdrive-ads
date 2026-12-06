@@ -765,16 +765,20 @@ _NOTE_NAMES_RE = re.compile(f"{_NB}(?:" + "|".join(sorted({re.escape(_note_stem(
 
 
 def _note_contact_stems(o):
-    """основы ФИО клиента и получателя из primaryContact и contacts[] (fName/lName/mName/name), кроме фамилий менеджеров."""
+    """основы ФИО клиента и получателя из primaryContact и contacts[] (fName/lName/mName/name/surname…).
+    Фамилии менеджеров КЦ исключаются только у contacts[] (там бывают менеджеры, ревью Богдана);
+    у primaryContact (сам клиент) — маскируем всегда, даже если совпало с менеджером (no-pii-debug-1206, ревью Влада)."""
     stems = set()
-    cs = [o.get("primaryContact")] + list(o.get("contacts") or []) if isinstance(o, dict) else []
-    for c in cs:
+    if not isinstance(o, dict):
+        return stems
+    cs = [(o.get("primaryContact"), True)] + [(c, False) for c in (o.get("contacts") or [])]
+    for c, primary in cs:
         if not isinstance(c, dict):
             continue
-        for k in ("fName", "lName", "mName", "name"):
+        for k in ("fName", "lName", "mName", "name", "surname", "lastName", "firstName", "middleName"):
             for tok in re.split(r"[\s,.;\-]+", str(c.get(k) or "")):
                 st = _note_stem(tok)
-                if st and st not in _NOTE_MGR_STEMS and not st.isdigit():
+                if st and not st.isdigit() and (primary or st not in _NOTE_MGR_STEMS):
                     stems.add(st)
     return stems
 
@@ -802,25 +806,13 @@ def _clean_note(text, stems=()):
     return t
 
 
-def _md_stems(m):
-    """основы ФИО клиента из заказа МойДроп (name/fio/clientName/recipient…), как _note_contact_stems для SalesDrive."""
-    stems = set()
-    if not isinstance(m, dict):
-        return stems
-    vals = [m.get(k) for k in ("name", "fio", "clientName", "client", "recipientName", "recipient", "lastName", "firstName", "middleName")]
-    for v in vals:
-        if isinstance(v, dict):
-            v = " ".join(str(v.get(k) or "") for k in ("name", "fio", "fName", "lName", "mName", "firstName", "lastName", "middleName"))
-        for tok in re.split(r"[\s,.;\-]+", str(v or "")):
-            st = _note_stem(tok)
-            if st and st not in _NOTE_MGR_STEMS and not st.isdigit():
-                stems.add(st)
-    return stems
-
-
-def _md_clean_note(m, limit):
-    """no-pii-debug-1206 (ревью В-1/В-2): примітка МойДроп для диагностики — только через _clean_note."""
-    return _clean_note(str((m or {}).get("description") or "")[:limit], _md_stems(m))
+def _note_signs(text):
+    """no-pii-debug-1206 (решение Шефа, ревью Влада): в отладочные узлы Firebase текст примітки НЕ пишем —
+    только признаки: длина, есть завдаток (сумма), есть «сайт», есть телефон (да/нет)."""
+    t = str(text or "")
+    dep = _DEPOSIT_RX.search(t)
+    return {"len": len(t), "deposit": int(dep.group(1)) if dep else 0,
+            "hasSait": bool(re.search(r"сайт|site", t, re.I)), "hasPhone": bool(_NOTE_NUM_RE.search(t))}
 
 
 def _sd_note(o):
@@ -999,7 +991,7 @@ def phone_debug(md_orders):
             "id": m.get("id"),
             "hasPhone": bool(re.sub(r"\D", "", str(m.get("phone") or ""))),
             "dateTime": m.get("dateTime"),
-            "note": _md_clean_note(m, 140),
+            "noteSigns": _note_signs(note),
             "matchedNote": bool(re.search(r"с\s*сайт", note, re.I)),
             "shop": shop,
             "createdWith": m.get("createdWith"),
@@ -2200,7 +2192,7 @@ def _status_histogram(md_orders):
                 if _DEPOSIT_RX.search(d):
                     desc_deposit += 1
                     if len(desc_samples) < 10:
-                        desc_samples.append(_md_clean_note(m, 60))
+                        desc_samples.append(_note_signs(d))
         # hist как СПИСОК {title,count} — названия статусов могут содержать . / # $ [ ] (запрещены в ключах Firebase)
         hist_list = [{"title": k, "count": v} for k, v in sorted(hist.items(), key=lambda kv: -kv[1])]
         payload = {"at": dt.datetime.utcnow().isoformat(), "hist": hist_list,
@@ -2482,7 +2474,7 @@ def _phone_detail_debug(md_orders):
 
 # ВЕРСИЯ СБОРЩИКА. Пишется в Firebase shop-reports/versions/ads при каждом запуске — портал «Звіти»
 # сравнивает с требуемой и показывает красную плашку, если на сервере стоит старая копия.
-COLLECTOR_VERSION = "2026-12-06.3"
+COLLECTOR_VERSION = "2026-12-06.4"
 
 
 
