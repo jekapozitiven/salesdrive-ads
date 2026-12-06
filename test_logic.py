@@ -93,7 +93,7 @@ check("дата и сумма остаются", nn("передплата 200 г
 check("дата дд.мм остаётся", nn("до 05.12 не забрав") == "до 05.12 не забрав")
 check("_sd_note берёт ФИО из заказа", c._sd_note({**o, "comment": "Коваленко відмова, тел 0671234567"}) == "[ім'я] відмова, тел [номер]")
 
-check("COLLECTOR_VERSION 2026-12-01.2", c.COLLECTOR_VERSION == "2026-12-01.2")
+check("COLLECTOR_VERSION 2026-12-06.4", c.COLLECTOR_VERSION == "2026-12-06.4")
 
 print("ВСЁ ЗЕЛЁНОЕ" if ok else "ЕСТЬ ОШИБКИ")
 raise SystemExit(0 if ok else 1)
