@@ -457,6 +457,64 @@ def fetch_all(date_from):
     return out
 
 
+# --- mirror-compare-1206 (№47, перенос зеркала заявок с Cloudflare на сервер): пока «Реклама» читает зеркало CF,
+# каждый прогон тем же запросом читает зеркало сервера (тот же ключ /sd-mirror/<ключ>) и пишет расхождения одной строкой
+# в лог и в mirror-compare.jsonl (в папке задачи). В Firebase ничего не пишет; к SalesDrive не ходит (оба — зеркала).
+# Выключить: SD_COMPARE_BASE="off". Переключение salesdrive_url — только после суток без расхождений.
+SD_COMPARE_BASE = os.environ.get("SD_COMPARE_BASE", "https://5-222-43-145.sslip.io/api/cf/frosty").strip().rstrip("/")
+MIRROR_COMPARE_FILE = os.environ.get("MIRROR_COMPARE_FILE", "mirror-compare.jsonl")
+
+
+def _compare_url():
+    m = re.search(r"/sd-mirror/([^/]+)", SD_URL)
+    if not m or SD_COMPARE_BASE.lower() in ("", "off"):
+        return None
+    return f"{SD_COMPARE_BASE}/sd-mirror/{m.group(1)}"
+
+
+def mirror_diff(a_orders, b_orders):
+    """Чистая функция: сравнение двух списков заявок по id, статусу и сумме."""
+    A = {str(o.get("id")): o for o in a_orders if isinstance(o, dict)}
+    B = {str(o.get("id")): o for o in b_orders if isinstance(o, dict)}
+    both = set(A) & set(B)
+    st = [i for i in both if str(A[i].get("statusId")) != str(B[i].get("statusId"))]
+    sm = [i for i in both if _num(A[i].get("paymentAmount")) != _num(B[i].get("paymentAmount"))]
+    return {"a": len(A), "b": len(B), "only_a": len(set(A) - set(B)), "only_b": len(set(B) - set(A)),
+            "status": len(st), "sum": len(sm), "ex": sorted(set(A) ^ set(B) | set(st) | set(sm))[:10]}
+
+
+def mirror_compare(orders, date_from):
+    url = _compare_url()
+    if not url:
+        return None
+    other, page = [], 1
+    try:
+        while page <= MAX_PAGES:
+            r = requests.get(url + "/api/order/list/", params={"page": page, "limit": LIMIT, "filter[orderTime][from]": date_from,
+                             "filter[statusId]": "__ALL__"}, timeout=TIMEOUT)
+            if r.status_code != 200:
+                raise RuntimeError(f"HTTP {r.status_code}")
+            resp = r.json()
+            batch = orders_from(resp)
+            other += batch
+            tp = (resp.get("totals", {}) or {}).get("pages") if isinstance(resp, dict) else None
+            if (tp and page >= int(tp)) or (not tp and len(batch) < LIMIT):
+                break
+            page += 1
+        d = mirror_diff(orders, other)
+        d["ok"] = d["only_a"] == 0 and d["only_b"] == 0 and d["status"] == 0 and d["sum"] == 0
+    except Exception as e:
+        d = {"ok": False, "error": str(e)[:200]}
+    d["at"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print("СРАВНЕНИЕ ЗЕРКАЛ (CF / сервер): " + json.dumps(d, ensure_ascii=False))
+    try:
+        with open(MIRROR_COMPARE_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(d, ensure_ascii=False) + "\n")
+    except Exception as e:
+        print(f"mirror-compare: {e}")
+    return d
+
+
 def probe(resp):
     print("Верхний уровень ответа, ключи:",
           list(resp.keys()) if isinstance(resp, dict) else type(resp).__name__)
@@ -2542,7 +2600,7 @@ def _phone_detail_debug(md_orders):
 
 # ВЕРСИЯ СБОРЩИКА. Пишется в Firebase shop-reports/versions/ads при каждом запуске — портал «Звіти»
 # сравнивает с требуемой и показывает красную плашку, если на сервере стоит старая копия.
-COLLECTOR_VERSION = "2026-12-06.7"
+COLLECTOR_VERSION = "2026-12-06.8"
 
 
 
@@ -2632,6 +2690,7 @@ def main():
         return
 
     orders = fetch_all(date_from)
+    mirror_compare(orders, date_from)
     print(f"Всего заказов за период: {len(orders)}")
     global SD_SELF_KEY
     _self_info = (None, None, "not-found")
