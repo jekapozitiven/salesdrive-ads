@@ -952,6 +952,10 @@ def phone_debug(md_orders):
     распознались ли фраза и магазин. Чтобы видеть, доходит ли заказ до коллектора и почему пропущен."""
     if not FIREBASE_DB_URL:
         return
+    # no-pii-debug-1206: только по явному PHONE_DEBUG=1 (ручная диагностика) и без номеров телефонов —
+    # раньше писалось каждым полным прогоном, с телефоном клиента, в базу, которую читают без входа.
+    if os.environ.get("PHONE_DEBUG", "").strip() not in ("1", "true", "yes"):
+        return
     target = re.sub(r"\D", "", os.environ.get("MD_DEBUG_PHONE", ""))[-9:]
     cands = []
     n_site = 0
@@ -972,9 +976,9 @@ def phone_debug(md_orders):
                 break
         cands.append({
             "id": m.get("id"),
-            "phone": str(m.get("phone") or ""),
+            "hasPhone": bool(re.sub(r"\D", "", str(m.get("phone") or ""))),
             "dateTime": m.get("dateTime"),
-            "note": note[:140],
+            "note": re.sub(r"\d{9,}", "[тел]", note[:140]),
             "matchedNote": bool(re.search(r"с\s*сайт", note, re.I)),
             "shop": shop,
             "createdWith": m.get("createdWith"),
@@ -989,8 +993,9 @@ def phone_debug(md_orders):
             target_detail = {"_err": str(e)}
     dbg = {"at": dt.datetime.now().isoformat(), "mdTotal": len(md_orders),
            "withSait": n_site, "candidates": cands[:60],
-           "targetPhone": target, "targetFound": target_order is not None,
-           "targetOrder": target_order, "targetDetail": target_detail}
+           "targetFound": target_order is not None,
+           "targetOrderId": (target_order or {}).get("id"),
+           "targetDetailKeys": sorted(target_detail.keys()) if isinstance(target_detail, dict) else None}
     try:
         requests.put(f"{FIREBASE_DB_URL}/shop-reports/phone-debug.json",
                      data=json.dumps(dbg, ensure_ascii=False, default=str).encode("utf-8"),
@@ -2540,7 +2545,7 @@ def _phone_detail_debug(md_orders):
 
 # ВЕРСИЯ СБОРЩИКА. Пишется в Firebase shop-reports/versions/ads при каждом запуске — портал «Звіти»
 # сравнивает с требуемой и показывает красную плашку, если на сервере стоит старая копия.
-COLLECTOR_VERSION = "2026-12-06.1"
+COLLECTOR_VERSION = "2026-12-06.2"
 
 
 
