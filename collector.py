@@ -358,7 +358,10 @@ def _sd_get(path, **kw):
             limited = _sd_is_limit(r.status_code, r.text)
         except Exception:
             limited = r.status_code == 429
-    _sd_usage(path, limited)
+    # sd-mirror-count (№47): «Реклама» читает через зеркало CF frosty-base (/sd-mirror/<токен>) — это НЕ запрос к SalesDrive
+    # (зеркало отдаёт из своей памяти), в лимит SalesDrive не идёт и в учёт не пишется; его чтения SalesDrive считает CF (/health).
+    if "/sd-mirror/" not in _base():
+        _sd_usage(path, limited)
     return r
 
 
@@ -2539,7 +2542,7 @@ def _phone_detail_debug(md_orders):
 
 # ВЕРСИЯ СБОРЩИКА. Пишется в Firebase shop-reports/versions/ads при каждом запуске — портал «Звіти»
 # сравнивает с требуемой и показывает красную плашку, если на сервере стоит старая копия.
-COLLECTOR_VERSION = "2026-12-06.6"
+COLLECTOR_VERSION = "2026-12-06.7"
 
 
 

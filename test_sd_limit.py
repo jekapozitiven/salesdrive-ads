@@ -95,7 +95,16 @@ before = list(usage()["hours"].values())[0]["n"]
 c.sd_order_by_ext("ABC-1")
 check("sd_order_by_ext учтён в sd-usage.json", list(usage()["hours"].values())[0]["n"] == before + 1)
 
-# 7) в коде не осталось прямых запросов к SalesDrive мимо учёта
+# 7) чтение через зеркало CF (/sd-mirror/<токен>) — не SalesDrive: в учёт не пишется (№47)
+before = json.dumps(usage())
+c.SD_URL = "frosty-base-dfesynchronization.bonnashops.workers.dev/sd-mirror/" + "k" * 24
+c._sd_dead.clear()
+MODE["m"] = "ok"
+c.fetch_page(1, "2026-12-01")
+check("через /sd-mirror/ — учёт не меняется (это не запрос к SalesDrive)", json.dumps(usage()) == before)
+c.SD_URL = "blink.salesdrive.me"
+
+# 8) в коде не осталось прямых запросов к SalesDrive мимо учёта
 src = open(c.__file__, encoding="utf-8").read()
 check("все запросы к SalesDrive — через _sd_get", '_base() + "/api' not in src)
 
