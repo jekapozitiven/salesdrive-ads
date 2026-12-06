@@ -310,10 +310,13 @@ def _base():
 # На сервере задача «Реклама» работает в папке data/ads → data/ads/sd-usage.json. Учёт не должен ронять прогон.
 SD_USAGE_FILE = os.environ.get("SD_USAGE_FILE", "sd-usage.json")
 SD_EXIT_LIMIT = 3   # код выхода «SalesDrive отказал по лимиту — данных нет»: «Здоровье» видит упавший прогон, а не зелёный
+SD_EXIT_DOWN = 4    # код выхода «SalesDrive недоступний» (5xx) — не путать с лимитом
+SD_5XX_TRIES = int(os.environ.get("SD_5XX_TRIES", "3"))
 
 
 def _sd_is_limit(status, text):
-    return status == 429 or (status == 400 and "limit" in str(text or "").lower())
+    """лимит: 429, или 400 с ЯВНЫМ «API limit reached» (400 про параметр limit — не лимит; ревью Влада)"""
+    return status == 429 or (status == 400 and "api limit reached" in str(text or "").lower())
 
 
 def _sd_usage(path, limited, now=None):
@@ -372,14 +375,17 @@ def _next_key():
 
 
 def fetch_page(page, date_from):
+    """Страница заказов SalesDrive. sd-limit-1206 b (ревью Влада): 429 — сразу код 3 без повторов (каждый повтор
+    тоже съедает лимит аккаунта); 400 «API limit reached» — ключ мёртв, следующий ключ; все ключи мёртвы — код 3;
+    5xx — не больше SD_5XX_TRIES попыток, затем код 4 «SalesDrive недоступний» (это не лимит)."""
     params = {
         "page": page,
         "limit": LIMIT,
         "filter[orderTime][from]": date_from,
         "filter[statusId]": "__ALL__",
     }
-    tries = len(SD_KEYS) * 2 + 2
-    for attempt in range(tries):
+    tries_5xx = 0
+    while True:
         ki, key = _next_key()
         if key is None:
             print("SalesDrive: все ключи упёрлись в суточный лимит — прогон БЕЗ данных, код 3 "
@@ -392,17 +398,22 @@ def fetch_page(page, date_from):
                 return r.json()
             except Exception:
                 raise SystemExit(f"SalesDrive вернул не-JSON: {r.text[:400]}")
-        if r.status_code in (429, 500, 502, 503, 504):
-            print(f"SalesDrive {r.status_code} (ключ #{ki + 1}) — жду 10s, попытка {attempt + 1}/{tries}")
-            time.sleep(10)
-            continue
-        if r.status_code == 400 and "limit" in (r.text or "").lower():
+        if r.status_code == 429:
+            print(f"SalesDrive 429 (ключ #{ki + 1}) — лимит запросов: прогон БЕЗ данных, код 3, без повторов.")
+            sys.exit(SD_EXIT_LIMIT)
+        if _sd_is_limit(r.status_code, r.text):
             print(f"SalesDrive: ключ #{ki + 1} упёрся в суточный лимит — переключаюсь на следующий.")
             _sd_dead.add(ki)
             continue
+        if 500 <= r.status_code <= 599:
+            tries_5xx += 1
+            if tries_5xx >= SD_5XX_TRIES:
+                print(f"SalesDrive недоступний: HTTP {r.status_code} {tries_5xx} раз подряд — прогон БЕЗ данных, код 4.")
+                sys.exit(SD_EXIT_DOWN)
+            print(f"SalesDrive {r.status_code} (ключ #{ki + 1}) — жду 10s, попытка {tries_5xx}/{SD_5XX_TRIES}")
+            time.sleep(10)
+            continue
         raise SystemExit(f"SalesDrive HTTP {r.status_code}: {r.text[:400]}")
-    print("SalesDrive: не удалось получить страницу (429/5xx после повторов) — прогон БЕЗ данных, код 3.")
-    sys.exit(SD_EXIT_LIMIT)
 
 
 def orders_from(resp):
@@ -2528,7 +2539,7 @@ def _phone_detail_debug(md_orders):
 
 # ВЕРСИЯ СБОРЩИКА. Пишется в Firebase shop-reports/versions/ads при каждом запуске — портал «Звіти»
 # сравнивает с требуемой и показывает красную плашку, если на сервере стоит старая копия.
-COLLECTOR_VERSION = "2026-12-06.5"
+COLLECTOR_VERSION = "2026-12-06.6"
 
 
 

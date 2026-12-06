@@ -32,6 +32,10 @@ def fake_get(url, params=None, headers=None, timeout=None):
         return R(200, {"data": [{"id": 1}], "totalPage": 1})
     if MODE["m"] == "400":
         return R(400, {"status": "error", "message": "API limit reached. API period: 24 hour. API limit: 1000."})
+    if MODE["m"] == "400param":
+        return R(400, {"status": "error", "message": "Parameter limit must be <= 100"})
+    if MODE["m"] == "503":
+        return R(503, {"status": "error"})
     return R(429, {"status": "error"})
 c.requests.get = fake_get
 
@@ -56,24 +60,42 @@ u = usage()
 check("400-лимит на всех ключах → выход с кодом 3 (было 0)", code == 3)
 check("400-лимит → last_limit_at записан, limited > 0", u["last_limit_at"] is not None and list(u["hours"].values())[0]["limited"] >= 1)
 
-# 3) 429 до конца попыток → тоже код 3
-c._sd_dead.clear()
-MODE["m"] = "429"
-code = None
-try:
-    c.fetch_page(1, "2026-12-01")
-except SystemExit as e:
-    code = e.code
-check("429 после повторов → код 3 (было 0)", code == 3)
+def run_page():
+    c._sd_dead.clear()
+    seen.clear()
+    try:
+        c.fetch_page(1, "2026-12-01")
+    except SystemExit as e:
+        return e.code
+    return None
 
-# 4) поиск заказа по внешнему номеру тоже считается
+# 3) 429 → сразу код 3, ОДИН запрос (повтор тоже съел бы лимит аккаунта)
+MODE["m"] = "429"
+code = run_page()
+check("429 → код 3 (было 0)", code == 3)
+check("429 → ровно 1 запрос, без повторов по ключам (было до 6)", len(seen) == 1)
+
+# 4) 5xx → «SalesDrive недоступний», код 4 (не лимит), не больше SD_5XX_TRIES запросов
+MODE["m"] = "503"
+code = run_page()
+check("503 → код 4 «недоступний», а не 3 «лимит»", code == 4)
+check("503 → запросов не больше SD_5XX_TRIES", len(seen) == c.SD_5XX_TRIES)
+
+# 5) 400 про параметр limit — не лимит: ни код 3, ни отметки в учёте
+before_limit = usage()["last_limit_at"]
+MODE["m"] = "400param"
+code = run_page()
+check("400 «Parameter limit…» — не считается лимитом (не код 3)", code not in (3, 0, None))
+check("400 «Parameter limit…» — last_limit_at не сдвинулся", usage()["last_limit_at"] == before_limit)
+
+# 6) поиск заказа по внешнему номеру тоже считается
 c._sd_dead.clear()
 MODE["m"] = "ok"
 before = list(usage()["hours"].values())[0]["n"]
 c.sd_order_by_ext("ABC-1")
 check("sd_order_by_ext учтён в sd-usage.json", list(usage()["hours"].values())[0]["n"] == before + 1)
 
-# 5) в коде не осталось прямых запросов к SalesDrive мимо учёта
+# 7) в коде не осталось прямых запросов к SalesDrive мимо учёта
 src = open(c.__file__, encoding="utf-8").read()
 check("все запросы к SalesDrive — через _sd_get", '_base() + "/api' not in src)
 
