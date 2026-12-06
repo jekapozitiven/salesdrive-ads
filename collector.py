@@ -500,15 +500,46 @@ def _mask_mirror_key(text):
     return t.replace(_MIRROR_KEY, "<ключ>") if _MIRROR_KEY else t
 
 
-def mirror_diff(a_orders, b_orders):
-    """Чистая функция: сравнение двух списков заявок по id, статусу и сумме."""
+MIRROR_FRESH_MIN = int(os.environ.get("MIRROR_FRESH_MIN", "10") or 10)   # PR #6: моложе — «свежие» (CF опрашивает раз в ~5 мин, сервер — вебхук сразу)
+MIRROR_EX_MAX = 2000   # потолок номеров в одной строке (защита размера лога)
+
+
+def _kyiv_utc(s):
+    """updateAt SalesDrive «YYYY-MM-DD HH:MM:SS» (время Киева) → aware UTC datetime; не разобрали — None"""
+    try:
+        from zoneinfo import ZoneInfo
+        t = dt.datetime.strptime(str(s or "").strip()[:19], "%Y-%m-%d %H:%M:%S")
+        return t.replace(tzinfo=ZoneInfo("Europe/Kyiv")).astimezone(dt.timezone.utc)
+    except Exception:
+        return None
+
+
+def _id_key(i):
+    return (0, int(i)) if str(i).isdigit() else (1, str(i))
+
+
+def mirror_diff(a_orders, b_orders, now=None, fresh_min=None):
+    """Чистая функция: сравнение двух списков заявок по id, статусу и сумме.
+    PR #6 (№47): заявка, изменённая (updateAt в любом из зеркал) меньше чем за fresh_min минут до сравнения, — «свежая»:
+    это отставание опроса CF, а не ошибка. ok:false — только по расхождениям старше. Номера — все (ex — старые, fresh — свежие)."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    fresh_min = MIRROR_FRESH_MIN if fresh_min is None else fresh_min
     A = {str(o.get("id")): o for o in a_orders if isinstance(o, dict)}
     B = {str(o.get("id")): o for o in b_orders if isinstance(o, dict)}
     both = set(A) & set(B)
     st = [i for i in both if str(A[i].get("statusId")) != str(B[i].get("statusId"))]
     sm = [i for i in both if _num(A[i].get("paymentAmount")) != _num(B[i].get("paymentAmount"))]
+    diff = set(A) ^ set(B) | set(st) | set(sm)
+    edge = now - dt.timedelta(minutes=fresh_min)
+
+    def is_fresh(i):
+        ts = [t for t in (_kyiv_utc((A.get(i) or {}).get("updateAt")), _kyiv_utc((B.get(i) or {}).get("updateAt"))) if t]
+        return bool(ts) and max(ts) >= edge   # время неизвестно — считаем старой (строже)
+    fresh = sorted((i for i in diff if is_fresh(i)), key=_id_key)
+    old = sorted((i for i in diff if i not in set(fresh)), key=_id_key)
     return {"a": len(A), "b": len(B), "only_a": len(set(A) - set(B)), "only_b": len(set(B) - set(A)),
-            "status": len(st), "sum": len(sm), "ex": sorted(set(A) ^ set(B) | set(st) | set(sm))[:10]}
+            "status": len(st), "sum": len(sm), "old": len(old), "fresh_n": len(fresh), "fresh_min": fresh_min,
+            "ex": old[:MIRROR_EX_MAX], "fresh": fresh[:MIRROR_EX_MAX]}
 
 
 def mirror_compare(orders, date_from):
@@ -530,7 +561,7 @@ def mirror_compare(orders, date_from):
                 break
             page += 1
         d = mirror_diff(orders, other)
-        d["ok"] = d["only_a"] == 0 and d["only_b"] == 0 and d["status"] == 0 and d["sum"] == 0
+        d["ok"] = d["old"] == 0   # PR #6: свежие (моложе MIRROR_FRESH_MIN мин) — отставание опроса CF, не ошибка
     except Exception as e:
         d = {"ok": False, "error": _mask_mirror_key(str(e))[:200]}
     d["at"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -2628,7 +2659,7 @@ def _phone_detail_debug(md_orders):
 
 # ВЕРСИЯ СБОРЩИКА. Пишется в Firebase shop-reports/versions/ads при каждом запуске — портал «Звіти»
 # сравнивает с требуемой и показывает красную плашку, если на сервере стоит старая копия.
-COLLECTOR_VERSION = "2026-12-06.9"
+COLLECTOR_VERSION = "2026-12-06.10"
 
 
 
