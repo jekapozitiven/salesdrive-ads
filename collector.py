@@ -802,6 +802,27 @@ def _clean_note(text, stems=()):
     return t
 
 
+def _md_stems(m):
+    """основы ФИО клиента из заказа МойДроп (name/fio/clientName/recipient…), как _note_contact_stems для SalesDrive."""
+    stems = set()
+    if not isinstance(m, dict):
+        return stems
+    vals = [m.get(k) for k in ("name", "fio", "clientName", "client", "recipientName", "recipient", "lastName", "firstName", "middleName")]
+    for v in vals:
+        if isinstance(v, dict):
+            v = " ".join(str(v.get(k) or "") for k in ("name", "fio", "fName", "lName", "mName", "firstName", "lastName", "middleName"))
+        for tok in re.split(r"[\s,.;\-]+", str(v or "")):
+            st = _note_stem(tok)
+            if st and st not in _NOTE_MGR_STEMS and not st.isdigit():
+                stems.add(st)
+    return stems
+
+
+def _md_clean_note(m, limit):
+    """no-pii-debug-1206 (ревью В-1/В-2): примітка МойДроп для диагностики — только через _clean_note."""
+    return _clean_note(str((m or {}).get("description") or "")[:limit], _md_stems(m))
+
+
 def _sd_note(o):
     """note для ads-ord: очищенный comment SalesDrive, только для статусов SD_NOTE_STATUS; иначе ''."""
     if not isinstance(o, dict) or str(o.get("statusId")) not in SD_NOTE_STATUS:
@@ -978,7 +999,7 @@ def phone_debug(md_orders):
             "id": m.get("id"),
             "hasPhone": bool(re.sub(r"\D", "", str(m.get("phone") or ""))),
             "dateTime": m.get("dateTime"),
-            "note": re.sub(r"\d{9,}", "[тел]", note[:140]),
+            "note": _md_clean_note(m, 140),
             "matchedNote": bool(re.search(r"с\s*сайт", note, re.I)),
             "shop": shop,
             "createdWith": m.get("createdWith"),
@@ -1847,7 +1868,8 @@ def mydrop_probe(days):
                         "sumRealMargin": round(s_real)}
         dbg = {"at": dt.datetime.now().isoformat(), "count": len(md),
                "allKeys": sorted(str(k) for k in md[0].keys()),
-               "trafficFields": srcfields, "marginStats": margin_stats, "samples": md[:3]}
+               "trafficFields": srcfields, "marginStats": margin_stats,
+               "sampleKeys": [sorted(str(k) for k in x.keys()) for x in md[:3] if isinstance(x, dict)]}  # no-pii-debug-1206: только ключи
         try:
             requests.put(f"{FIREBASE_DB_URL}/shop-reports/mydrop-debug.json",
                          data=json.dumps(dbg, ensure_ascii=False, default=str).encode("utf-8"),
@@ -2143,40 +2165,6 @@ def update_website_margins(md_orders, days, pay_idx=None):
         reaggregate_ads_from_ord(touched)
 
 
-def _probe_examples(md_orders):
-    """Крошечная диагностика: по 3 примерам (CRM-номера) показывает поля списка + деталь
-    (примечание/приватное примечание/цвет/предоплату) -> Firebase shop-reports/mydrop-example-debug."""
-    if not FIREBASE_DB_URL or not MYDROP_KEY:
-        return
-    targets = {"433258688", "433509401", "429895230"}
-    headers = {"X-API-KEY": MYDROP_KEY, "Accept": "application/json"}
-    out = []
-    try:
-        for m in md_orders:
-            if not isinstance(m, dict) or str(m.get("index")) not in targets:
-                continue
-            det = mydrop_detail(m.get("id"), headers) or {}
-            d = det.get("data") if isinstance(det.get("data"), dict) else det
-            d = d if isinstance(d, dict) else {}
-            out.append({
-                "index": m.get("index"),
-                "list_description": str(m.get("description") or "")[:80],
-                "list_prepay": m.get("prepayAmount"), "list_deliveryPayment": m.get("deliveryPayment"),
-                "total": m.get("total"),
-                "detail_description": str(d.get("description") or "")[:80],
-                "detail_privateDescription": str(d.get("privateDescription") or "")[:80],
-                "detail_prepayAmount": d.get("prepayAmount"), "detail_fullPrepayAmount": d.get("fullPrepayAmount"),
-                "detail_rowVariant": d.get("_rowVariant"),
-            })
-        requests.put(f"{FIREBASE_DB_URL}/shop-reports/mydrop-example-debug.json",
-                     data=json.dumps({"at": dt.datetime.utcnow().isoformat(), "found": len(out), "samples": out},
-                                     ensure_ascii=False).encode("utf-8"),
-                     headers={"Content-Type": "application/json"}, timeout=40)
-        print(f"example-debug: найдено {len(out)}")
-    except Exception as e:
-        print(f"example-debug: {e}")
-
-
 def _collector_heartbeat(which):
     """Пишет в Firebase, какой прогон и когда реально отработал (чтобы видеть, что крутится)."""
     if not FIREBASE_DB_URL:
@@ -2212,7 +2200,7 @@ def _status_histogram(md_orders):
                 if _DEPOSIT_RX.search(d):
                     desc_deposit += 1
                     if len(desc_samples) < 10:
-                        desc_samples.append(d[:60])
+                        desc_samples.append(_md_clean_note(m, 60))
         # hist как СПИСОК {title,count} — названия статусов могут содержать . / # $ [ ] (запрещены в ключах Firebase)
         hist_list = [{"title": k, "count": v} for k, v in sorted(hist.items(), key=lambda kv: -kv[1])]
         payload = {"at": dt.datetime.utcnow().isoformat(), "hist": hist_list,
@@ -2224,55 +2212,6 @@ def _status_histogram(md_orders):
         print(f"status-debug: статусов {len(hist)}")
     except Exception as e:
         print(f"status-debug: {e}")
-
-
-def _detail_sample_debug(md_orders, n=24):
-    """ДИАГНОСТИКА: тянет детальные карточки N заказов (параллельно) и пишет цвет/примечание/поля оплаты
-    в Firebase shop-reports/mydrop-detail-debug — чтобы понять, как выглядят цветные/задаток-заказы."""
-    if not FIREBASE_DB_URL or not MYDROP_KEY:
-        return
-    from concurrent.futures import ThreadPoolExecutor
-    headers = {"X-API-KEY": MYDROP_KEY, "Accept": "application/json"}
-    ids = [m.get("id") for m in md_orders[:n] if isinstance(m, dict) and m.get("id")]
-    # явно добавим примеры-заказы (по CRM-номеру index), чтобы увидеть их примечание/предоплату
-    targets = {"433258688", "433509401", "429895230"}
-    for m in md_orders:
-        if isinstance(m, dict) and str(m.get("index")) in targets and m.get("id") not in ids:
-            ids.append(m.get("id"))
-
-    def one(oid):
-        try:
-            det = mydrop_detail(oid, headers) or {}
-            d = det.get("data") if isinstance(det.get("data"), dict) else det
-            if not isinstance(d, dict):
-                return None
-            cv = d.get("_cellVariants") or {}
-            cv_nonempty = {str(k): v for k, v in cv.items() if v} if isinstance(cv, dict) else str(cv)
-            os_ = d.get("orderStatus")
-            return {
-                "index": d.get("index"), "status": (os_.get("title") if isinstance(os_, dict) else os_),
-                "_rowVariant": d.get("_rowVariant"), "_cellVariants": cv_nonempty,
-                "prepayAmount": d.get("prepayAmount"), "fullPrepayAmount": d.get("fullPrepayAmount"),
-                "deliveryPayment": d.get("deliveryPayment"), "deliveryPaymentReceived": d.get("deliveryPaymentReceived"),
-                "total": d.get("total"),
-                "description": str(d.get("description") or "")[:70],
-                "privateDescription": str(d.get("privateDescription") or "")[:70],
-            }
-        except Exception:
-            return None
-    out = []
-    with ThreadPoolExecutor(max_workers=16) as ex:
-        for r in ex.map(one, ids):
-            if r:
-                out.append(r)
-    try:
-        requests.put(f"{FIREBASE_DB_URL}/shop-reports/mydrop-detail-debug.json",
-                     data=json.dumps({"at": dt.datetime.utcnow().isoformat(), "samples": out},
-                                     ensure_ascii=False).encode("utf-8"),
-                     headers={"Content-Type": "application/json"}, timeout=60)
-        print(f"detail-debug: карточек {len(out)}")
-    except Exception as e:
-        print(f"detail-debug: {e}")
 
 
 def _parse_ret_date(s):
@@ -2528,9 +2467,7 @@ def _phone_detail_debug(md_orders):
             "createdWith": m.get("createdWith"),
             "listKeys": sorted(m.keys()),
             "detailKeys": sorted(d.keys()) if isinstance(d, dict) else [],
-            # сырьё как строка — чтобы «плохие» ключи внутри карточки не роняли PUT
-            "listRaw": json.dumps(m, ensure_ascii=False),
-            "detailRaw": json.dumps(d, ensure_ascii=False) if isinstance(d, dict) else "",
+            # no-pii-debug-1206: только ключи (listKeys/detailKeys), сырые карточки с ПДн не пишем
         })
         time.sleep(0.2)
     payload = {"at": dt.datetime.now().isoformat(),
@@ -2545,7 +2482,7 @@ def _phone_detail_debug(md_orders):
 
 # ВЕРСИЯ СБОРЩИКА. Пишется в Firebase shop-reports/versions/ads при каждом запуске — портал «Звіти»
 # сравнивает с требуемой и показывает красную плашку, если на сервере стоит старая копия.
-COLLECTOR_VERSION = "2026-12-06.2"
+COLLECTOR_VERSION = "2026-12-06.3"
 
 
 

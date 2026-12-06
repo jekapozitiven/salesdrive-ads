@@ -14,8 +14,10 @@ class FakeResp:
     text = "{}"
 collector.requests.put = lambda url, **kw: calls.append((url, kw)) or FakeResp()
 
+NOTE_PII = "оформил с сайта блек Arm-637, Іваненко Олена 067 111 22 33, запасний +38 (050) 123-45-67, ще 050-123-45-67 завдаток 200"
 ORDERS = [
-    {"id": 1, "phone": "+380501234567", "dateTime": "2026-12-06 10:00", "description": "оформил с сайта блек Arm-637"},
+    {"id": 1, "phone": "+380501234567", "name": "Іваненко Олена", "dateTime": "2026-12-06 10:00", "description": NOTE_PII,
+     "orderStatus": {"title": "Оформленные"}},
     {"id": 2, "phone": "0671112233", "dateTime": "2026-12-06 11:00", "description": "обычный заказ"},
 ]
 
@@ -39,6 +41,26 @@ sent = [kw.get("data") for u, kw in calls if "phone-debug" in u]
 check("с PHONE_DEBUG=1 phone-debug пишется", len(sent) == 1)
 body = sent[0].decode("utf-8") if sent and isinstance(sent[0], bytes) else str(sent[0] if sent else "")
 check("в phone-debug нет номеров телефонов", not re.search(r"\d{9,}", re.sub(r"\d{4}-\d{2}-\d{2}T[\d:.]+", "", body)))
+
+DIGITS = re.compile(r"\d(?:[\s().\-+]*\d){6,}")
+def pii_free(text):
+    return not DIGITS.search(text) and "Іваненко" not in text and "Олена" not in text
+check("в phone-debug примітка без ФИО и телефонов (пробелы/скобки/дефисы)", pii_free(re.sub(r'"at": "[^"]*"|"dateTime": "[^"]*"', "", body)))
+
+# 4) mydrop-status-debug.depositSamples — каждый полный прогон, без флага: тоже без ПДн
+os.environ.pop("PHONE_DEBUG", None)
+calls.clear()
+collector._status_histogram(ORDERS)
+st = [kw.get("data") for u, kw in calls if "mydrop-status-debug" in u]
+sb = st[0].decode("utf-8") if st and isinstance(st[0], bytes) else ""
+check("mydrop-status-debug пишется", bool(sb))
+check("depositSamples без ФИО и телефонов", bool(sb) and pii_free(re.sub(r'"at": "[^"]*"', "", sb)) and "[номер]" in sb)
+
+# 5) ручные дампы — только ключи, мёртвый код удалён
+src0 = open(collector.__file__, encoding="utf-8").read()
+check("mydrop-debug без сырых заказов (samples: md[:3])", '"samples": md[:3]' not in src0)
+check("phone-detail-debug без listRaw/detailRaw", "listRaw" not in src0 and "detailRaw" not in src0)
+check("мёртвые _probe_examples/_detail_sample_debug удалены", "_probe_examples" not in src0 and "_detail_sample_debug" not in src0)
 
 # 3) в коде нет зашитого номера телефона по умолчанию
 src = open(collector.__file__, encoding="utf-8").read()
