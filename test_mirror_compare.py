@@ -71,5 +71,37 @@ c.SD_URL = "x.workers.dev/sd-mirror/" + "k" * 24
 c.SD_COMPARE_BASE = "off"
 check("SD_COMPARE_BASE=off — выключено", c.mirror_compare(A, "2026-11-29") is None)
 
+# 8) PR #6: свежие (моложе 10 мин) — отдельно и не дают ok:false; старые — дают; номера все
+import datetime as _dt
+NOW = _dt.datetime(2026, 12, 6, 14, 37, 6, tzinfo=_dt.timezone.utc)   # 16:37:06 Киев
+def row(i, st, upd):
+    return {"id": i, "statusId": st, "paymentAmount": 1, "updateAt": upd}
+a_rows = [row(i, 4, "2026-12-06 16:20:00") for i in range(1, 16)] + [row(100, 4, "2026-12-06 10:00:00")]
+b_rows = [row(i, 5, "2026-12-06 16:32:40") for i in range(1, 16)] + [row(100, 4, "2026-12-06 10:00:00")]
+d = c.mirror_diff(a_rows, b_rows, now=NOW)
+check("15 статусов изменены за 4 мин — все свежие, старых 0", d["status"] == 15 and d["fresh_n"] == 15 and d["old"] == 0 and d["ex"] == [])
+check("номера — все 15, не первые 10, по порядку", d["fresh"] == [str(i) for i in range(1, 16)])
+b_rows2 = list(b_rows); b_rows2[-1] = row(100, 9, "2026-12-06 16:00:00")   # изменена 37 мин назад
+d = c.mirror_diff(a_rows, b_rows2, now=NOW)
+check("старое расхождение (37 мин) — в ex, считается", d["old"] == 1 and d["ex"] == ["100"] and d["fresh_n"] == 15)
+d = c.mirror_diff([row(i, 1, "2026-12-01 10:00:00") for i in range(200, 215)], [row(i, 2, "2026-12-01 10:00:00") for i in range(200, 215)], now=NOW)
+check("15 старых расхождений — в ex все 15", d["old"] == 15 and len(d["ex"]) == 15)
+d = c.mirror_diff([row(7, 1, "")], [row(7, 2, None)], now=NOW)
+check("время неизвестно — считаем старой (строже)", d["old"] == 1 and d["ex"] == ["7"])
+d = c.mirror_diff([], [row(15876, 1, "2026-12-06 16:31:13")], now=NOW)
+check("новая заявка только на сервере, 6 мин — свежая", d["only_b"] == 1 and d["fresh"] == ["15876"] and d["old"] == 0)
+
+# 9) mirror_compare: ok зависит только от старых
+c.SD_URL = "x.workers.dev/sd-mirror/" + "k" * 24
+c.SD_COMPARE_BASE = "https://5-222-43-145.sslip.io/api/cf/frosty"
+_now = _dt.datetime.now(_dt.timezone.utc).astimezone(__import__("zoneinfo").ZoneInfo("Europe/Kyiv")).strftime("%Y-%m-%d %H:%M:%S")
+SERVER["code"] = 200
+SERVER["rows"] = [row(1, 5, _now)]
+d = c.mirror_compare([row(1, 4, "2026-12-06 09:00:00")], "2026-11-29")
+check("mirror_compare: только свежее расхождение — ok:true", d["ok"] is True and d["fresh_n"] == 1)
+SERVER["rows"] = [row(1, 5, "2026-12-01 09:00:00")]
+d = c.mirror_compare([row(1, 4, "2026-12-01 09:00:00")], "2026-11-29")
+check("mirror_compare: старое расхождение — ok:false", d["ok"] is False and d["ex"] == ["1"])
+
 print("ИТОГО:", "OK" if not fails else f"{fails} FAIL")
 sys.exit(1 if fails else 0)
