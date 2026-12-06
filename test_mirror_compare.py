@@ -49,9 +49,17 @@ SERVER["code"] = 503
 d = c.mirror_compare(A, "2026-11-29")
 check("503 — ok:false с ошибкой, без исключения", d["ok"] is False and "503" in d["error"])
 
+# 4б) ошибка сети с адресом зеркала — ключ НЕ попадает в лог и файл
+def boom(url, params=None, headers=None, timeout=None):
+    raise ConnectionError(f"HTTPSConnectionPool: Max retries exceeded with url: {url}/api/order/list/?page=1")
+c.requests.get = boom
+d = c.mirror_compare(A, "2026-11-29")
+check("ошибка сети — ключ зеркала замаскирован (<ключ>)", "k" * 24 not in json.dumps(d, ensure_ascii=False) and "<ключ>" in d["error"])
+c.requests.get = fake_get
+
 # 5) в файле — по строке на прогон, без ПДн (только счётчики и id)
 lines = open(os.environ["MIRROR_COMPARE_FILE"], encoding="utf-8").read().strip().split("\n")
-check("mirror-compare.jsonl — 4 строки", len(lines) == 4 and all(json.loads(l).get("at") for l in lines))
+check("mirror-compare.jsonl — 5 строк, ключа нет", len(lines) == 5 and "k" * 24 not in "".join(lines) and all(json.loads(l).get("at") for l in lines))
 
 # 6) не в SalesDrive и не в учёт лимита
 check("учёт sd-usage не тронут (сравнение не ходит в SalesDrive)", not os.path.exists(os.environ["SD_USAGE_FILE"]))

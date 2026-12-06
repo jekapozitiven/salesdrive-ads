@@ -472,6 +472,11 @@ def _compare_url():
     return f"{SD_COMPARE_BASE}/sd-mirror/{m.group(1)}"
 
 
+def _mask_mirror_key(text):
+    """ключ зеркала (/sd-mirror/<ключ>) не попадает ни в лог, ни в файл — ревью Влада PR #4"""
+    return re.sub(r"(/sd-mirror/)[^/\s'\"?]+", r"\1<ключ>", str(text or ""))
+
+
 def mirror_diff(a_orders, b_orders):
     """Чистая функция: сравнение двух списков заявок по id, статусу и сумме."""
     A = {str(o.get("id")): o for o in a_orders if isinstance(o, dict)}
@@ -504,7 +509,7 @@ def mirror_compare(orders, date_from):
         d = mirror_diff(orders, other)
         d["ok"] = d["only_a"] == 0 and d["only_b"] == 0 and d["status"] == 0 and d["sum"] == 0
     except Exception as e:
-        d = {"ok": False, "error": str(e)[:200]}
+        d = {"ok": False, "error": _mask_mirror_key(str(e))[:200]}
     d["at"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     print("СРАВНЕНИЕ ЗЕРКАЛ (CF / сервер): " + json.dumps(d, ensure_ascii=False))
     try:
