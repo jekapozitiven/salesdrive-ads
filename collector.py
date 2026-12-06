@@ -952,7 +952,7 @@ def phone_debug(md_orders):
     распознались ли фраза и магазин. Чтобы видеть, доходит ли заказ до коллектора и почему пропущен."""
     if not FIREBASE_DB_URL:
         return
-    target = re.sub(r"\D", "", os.environ.get("MD_DEBUG_PHONE", "0990760920"))[-9:]
+    target = re.sub(r"\D", "", os.environ.get("MD_DEBUG_PHONE", ""))[-9:]
     cands = []
     n_site = 0
     target_order = None
@@ -2540,7 +2540,7 @@ def _phone_detail_debug(md_orders):
 
 # ВЕРСИЯ СБОРЩИКА. Пишется в Firebase shop-reports/versions/ads при каждом запуске — портал «Звіти»
 # сравнивает с требуемой и показывает красную плашку, если на сервере стоит старая копия.
-COLLECTOR_VERSION = "2026-12-01.2"
+COLLECTOR_VERSION = "2026-12-06.1"
 
 
 
