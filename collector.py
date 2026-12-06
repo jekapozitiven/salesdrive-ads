@@ -21,6 +21,28 @@ from urllib.parse import quote, unquote_plus
 import requests
 
 SD_URL    = os.environ.get("SALESDRIVE_URL", "").strip().rstrip("/")
+
+# mask-key-1206 (ревью Влада PR #4): значение ключа зеркала (/sd-mirror/<ключ>) нигде не печатается — ни в print,
+# ни в трассировке ошибок, ни в файлах. Подмена на «<ключ>» на уровне stdout/stderr — ловит и то, что напечатают requests/urllib3.
+_MIRROR_KEY = (re.search(r"/sd-mirror/([^/?#\s]+)", SD_URL) or [None, None])[1]
+
+
+class _MaskOut:
+    def __init__(self, out):
+        self._o = out
+
+    def write(self, t):
+        return self._o.write(t.replace(_MIRROR_KEY, "<ключ>") if (_MIRROR_KEY and isinstance(t, str)) else t)
+
+    def flush(self):
+        return self._o.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._o, name)
+
+
+if _MIRROR_KEY and len(_MIRROR_KEY) >= 8 and not isinstance(sys.stdout, _MaskOut):
+    sys.stdout, sys.stderr = _MaskOut(sys.stdout), _MaskOut(sys.stderr)
 SD_KEY    = os.environ.get("SALESDRIVE_API_KEY", "").strip()
 # Несколько ключей SalesDrive: основной + до двух дополнительных. Запросы раскидываем
 # по кругу (round-robin) — каждый ключ получает ~1/3 нагрузки, а суточная квота = 3×1000.
@@ -474,7 +496,8 @@ def _compare_url():
 
 def _mask_mirror_key(text):
     """ключ зеркала (/sd-mirror/<ключ>) не попадает ни в лог, ни в файл — ревью Влада PR #4"""
-    return re.sub(r"(/sd-mirror/)[^/\s'\"?]+", r"\1<ключ>", str(text or ""))
+    t = re.sub(r"(/sd-mirror/)[^/\s'\"?]+", r"\1<ключ>", str(text or ""))
+    return t.replace(_MIRROR_KEY, "<ключ>") if _MIRROR_KEY else t
 
 
 def mirror_diff(a_orders, b_orders):
@@ -2605,7 +2628,7 @@ def _phone_detail_debug(md_orders):
 
 # ВЕРСИЯ СБОРЩИКА. Пишется в Firebase shop-reports/versions/ads при каждом запуске — портал «Звіти»
 # сравнивает с требуемой и показывает красную плашку, если на сервере стоит старая копия.
-COLLECTOR_VERSION = "2026-12-06.8"
+COLLECTOR_VERSION = "2026-12-06.9"
 
 
 
